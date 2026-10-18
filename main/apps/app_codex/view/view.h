@@ -6,6 +6,7 @@
 #include <apps/app_codex/codex_quota_client.h>
 #include <cstdint>
 #include <memory>
+#include "expression.h"
 
 namespace view {
 class CodexView {
@@ -51,6 +52,12 @@ private:
     uint32_t _vibe_background = UINT32_MAX;
     bool _vibe_full_redraw = true;
     bool _vibe_was_animating = false;
+    vibe::Expression _vibe_expression = vibe::Expression::None;
+    uint32_t _vibe_expression_started = 0;
+    uint32_t _vibe_expression_until = 0;
+    uint32_t _vibe_expression_event = 0;
+    uint32_t _vibe_next_idle = 0;
+    uint8_t _vibe_idle_index = 0;
     void initVibe(lv_obj_t* parent);
     void updateVibe();
     void drawVibe(lv_layer_t* layer, int x, int y);

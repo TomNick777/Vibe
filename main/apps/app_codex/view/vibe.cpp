@@ -139,8 +139,21 @@ void CodexView::updateVibe()
         setTextIfChanged(*_vibe_quota_reset, reset.c_str());
         _vibe_details_dirty = false;
     }
-    const bool animating = !connected || recording || busy || now % 4700 < 200 ||
-                           activeUntil(_vibe_touch_until, now);
+    const bool idle = connected && !recording && !busy && !error && !approval && !details;
+    if (!idle) {
+        _vibe_expression_until = 0;
+        _vibe_next_idle = now + _vibe_quota.idleSeconds * 1000;
+    } else if (_vibe_quota.idleAnimations && !activeUntil(_vibe_next_idle, now) &&
+               !activeUntil(_vibe_expression_until, now)) {
+        constexpr vibe::Expression sequence[] = {vibe::Expression::Glance, vibe::Expression::Wink,
+            vibe::Expression::Curious, vibe::Expression::DoubleBlink, vibe::Expression::Happy};
+        _vibe_expression = sequence[_vibe_idle_index++ % 5];
+        _vibe_expression_started = now;
+        _vibe_expression_until = now + 2800;
+        _vibe_next_idle = now + _vibe_quota.idleSeconds * 1000;
+    }
+    const bool animating = !connected || recording || busy || (idle && now % 4700 < 200) ||
+                           activeUntil(_vibe_touch_until, now) || activeUntil(_vibe_expression_until, now);
     if (_vibe_full_redraw) {
         lv_obj_invalidate(_vibe_canvas->get());
         _vibe_full_redraw = false;
@@ -149,10 +162,10 @@ void CodexView::updateVibe()
         // Stable quota rings and labels no longer repaint at the animation rate.
         lv_area_t area;
         lv_obj_get_coords(_vibe_canvas->get(), &area);
-        area.x2 = area.x1 + 320;
-        area.y2 = area.y1 + 275;
-        area.x1 += 145;
-        area.y1 += 174;
+        area.x2 = area.x1 + 365;
+        area.y2 = area.y1 + 340;
+        area.x1 += 100;
+        area.y1 += 95;
         lv_obj_invalidate_area(_vibe_canvas->get(), &area);
     }
     _vibe_was_animating = animating;
@@ -277,22 +290,63 @@ void CodexView::drawVibe(lv_layer_t* layer, int x, int y)
     progress(ringOuter - laneWidth - laneGap, 90, 180, five.remaining, five.stale, five.color, laneWidth);
     progress(ringOuter, 270, 180, shared.remaining, shared.stale, shared.color, ringWidth, true);
 
-    const uint32_t blinkPhase = now % 4700;
-    float open = !connected ? 0.22f + 0.05f * std::sin(t) : 1.0f;
-    if (connected && blinkPhase < 180 && !recording && !approval) {
-        open = std::abs(static_cast<float>(blinkPhase) - 90.0f) / 90.0f;
+    vibe::Face face;
+    if (!connected) {
+        face.left = face.right = 0.10f + 0.015f * std::sin(t);
+        face.y = 2 * std::sin(t);
+    } else if (error) {
+        face.left = 0.65f; face.right = 0.85f;
+        face.leftY = 5; face.rightY = -5;
+    } else if (recording) {
+        face.left = face.right = 1.06f;
+        face.y = 2 * std::sin(t * 5);
+    } else if (approval) {
+        // Confirmation is a real host state; decorative actions never imitate it.
+    } else if (busy) {
+        face.left = 0.76f + 0.17f * std::sin(t * 4);
+        face.right = 0.76f - 0.17f * std::sin(t * 4);
+        face.x = 7 * std::sin(t * 2);
+    } else if (activeUntil(_vibe_expression_until, now)) {
+        face = vibe::face(_vibe_expression, static_cast<float>(now - _vibe_expression_started) / 1000);
+    } else if (now % 4700 < 180) {
+        face.left = face.right = std::abs(static_cast<float>(now % 4700) - 90) / 90;
     }
-    if (activeUntil(_vibe_touch_until, now)) open = 0.22f;
-    int height = std::max(6, static_cast<int>(64 * open));
-    int shift = busy ? static_cast<int>(8 * std::sin(t * 2)) : 0;
-    int lift = !connected ? static_cast<int>(3 * std::sin(t)) : recording ? static_cast<int>(2 * std::sin(t * 5)) : 0;
-    for (int center : {183, 283}) {
-        rect(center - 19 + shift, 215 - height / 2 + lift, 38, height, 19, color, connected ? LV_OPA_COVER : 135);
-        if (connected && height > 30) rect(center - 9 + shift, 215 - height / 2 + 9 + lift, 8, 12, 4, 0xF0FDFF, 160);
+    if (activeUntil(_vibe_touch_until, now) && !recording && !error && !busy && !approval)
+        face.left = face.right = 0.12f;
+    for (int side = 0; side < 2; ++side) {
+        const float cx = 233 + (side ? 42 : -42) + face.x;
+        const float cy = 215 + face.y + (side ? face.rightY : face.leftY);
+        const int height = std::max(6, static_cast<int>(156.8f * (side ? face.right : face.left)));
+        if (face.happy) {
+            lv_draw_arc_dsc_t d;
+            lv_draw_arc_dsc_init(&d);
+            d.center = {static_cast<int32_t>(x + cx), static_cast<int32_t>(y + cy + 8)};
+            d.radius = 28; d.start_angle = 190; d.end_angle = 350;
+            d.width = 12; d.rounded = true; d.color = lv_color_hex(color); d.opa = LV_OPA_COVER;
+            lv_draw_arc(layer, &d);
+        } else if (height == 56) {
+            rect(static_cast<int>(cx) - 28, static_cast<int>(cy) - 28, 56, 56, 28,
+                 color, connected ? LV_OPA_COVER : 135);
+        } else {
+            lv_draw_line_dsc_t d;
+            lv_draw_line_dsc_init(&d);
+            const float half = std::max(0, height - 56) / 2.0f;
+            const float dx = std::sin(face.tilt) * half, dy = std::cos(face.tilt) * half;
+            if (height >= 56) {
+                d.p1 = {static_cast<int32_t>(x + cx - dx), static_cast<int32_t>(y + cy - dy)};
+                d.p2 = {static_cast<int32_t>(x + cx + dx), static_cast<int32_t>(y + cy + dy)};
+            } else {
+                d.p1 = {static_cast<int32_t>(x + cx - (56 - height) / 2.0f), static_cast<int32_t>(y + cy)};
+                d.p2 = {static_cast<int32_t>(x + cx + (56 - height) / 2.0f), static_cast<int32_t>(y + cy)};
+            }
+            d.width = std::min(56, height); d.round_start = true; d.round_end = true;
+            d.color = lv_color_hex(color); d.opa = connected ? LV_OPA_COVER : 135;
+            lv_draw_line(layer, &d);
+        }
     }
     // A quiet listening indicator rather than an invented audio waveform.
     if (recording) for (int i = 0; i < 5; ++i) {
         const int h = 5 + static_cast<int>(9 * (1 + std::sin(t * 6 + i * 0.8f)));
-        rect(209 + i * 10, 257 - h / 2, 5, h, 3, color, 210);
+        rect(209 + i * 10, 316 - h / 2, 5, h, 3, color, 210);
     }
 }

@@ -19,6 +19,32 @@ uv pip install --python windows_bridge/.venv/Scripts/python.exe -e "windows_brid
 ./scripts/start-vibe.ps1 run
 ```
 
+电脑重启后需再次启动 Bridge；也可由本地进程管理器运行上面的 `run` 命令。
+Bridge 使用 `127.0.0.1:18743/health` 检查自身进程并防止重复启动，HTTP 不接受控制请求。
+进程管理器显示运行中只表示 Bridge 进程可用，手表连接及额度同步以状态页和日志为准。
+
+## 托盘、状态与互动设置
+
+`run` 默认显示 Windows 托盘图标。双击图标或右键选择“状态与设置”，查看 BLE 连接、
+虚拟麦克风、录音阶段、Codex 两项额度和 X 共享周额度；缓存和过期读数会标明。
+关闭窗口只收起到托盘，右键“退出 Bridge”才会停止音频、断开连接并退出。
+原 Harbor 启动命令继续可用；重复启动不会额外连接设备。
+首次启动时直接打开状态页可用 `./scripts/start-vibe.ps1 run -ShowWindow`。
+
+“设置与互动”可保存空闲动作开关、动作间隔（8–120 秒）、额度轮询间隔（60–3600 秒）
+和 X 额度读取开关；设置在当前进程生效，并保留其余本地配置。
+设备表情试播包括眨眼、好奇、开心、侧看、双眨和点头，需要本轮新版固件。
+录音时拒绝试播或手动重连；表情请求五秒后失效，同一请求只播放一次。
+自动待机动作受语音、异常、确认状态和额度详情页优先级约束。
+
+需要纯后台命令行模式时使用：
+
+```powershell
+./scripts/start-vibe.ps1 run -Headless
+```
+
+此轮不新增自动开机启动，也不改变输入法或 Windows 默认音频设备。
+
 在设备菜单打开 Vibe；微信输入法使用“按住 Ctrl+Win 说话”和
 `CABLE Output (VB-Audio Virtual Cable)`。默认 A 按住/松开控制语音，B 为 Return，
 B 长按为 Ctrl+Return。配置保存在忽略的 `config.local.json`。

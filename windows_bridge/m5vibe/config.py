@@ -21,10 +21,17 @@ class Config:
     confirm_long_modifier: int = 1  # Left Control, rather than macOS Command.
     # Toggle: A starts, A/B stops; hold: release ends capture.
     voice_mode: str = "hold"
+    idle_animations: bool = True
+    idle_seconds: int = 18
 
     @classmethod
     def load(cls, path: Path):
         config = cls(**json.loads(path.read_text(encoding="utf-8"))) if path.exists() else cls()
+        config.validate()
+        return config
+
+    def validate(self):
+        config = self
         for name in ("primary_key", "primary_modifier", "confirm_key", "confirm_modifier",
                      "confirm_long_key", "confirm_long_modifier"):
             value = getattr(config, name)
@@ -42,11 +49,16 @@ class Config:
             raise ValueError("wechat_ime requires hold mode; typeless requires toggle mode")
         if type(config.quota_poll_seconds) is not int or not 60 <= config.quota_poll_seconds <= 3600:
             raise ValueError("quota_poll_seconds must be between 60 and 3600")
-        return config
+        if type(config.idle_animations) is not bool:
+            raise ValueError("idle_animations must be a boolean")
+        if type(config.idle_seconds) is not int or not 8 <= config.idle_seconds <= 120:
+            raise ValueError("idle_seconds must be between 8 and 120")
 
     def save(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
 
     def ready_message(self, ready: bool) -> dict:
         return {"type": "bridge_ready", "input_mode": self.input_mode,

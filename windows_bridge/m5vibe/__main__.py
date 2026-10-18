@@ -47,7 +47,7 @@ async def doctor(config):
     return 0 if result["codex"] == "ready" and (result["audio"] == "ready" or not config.microphone) else 2
 
 
-async def execute(args):
+async def execute(args, dashboard=None):
     config = Config.load(args.config)
     if args.command == "init":
         if not args.config.exists():
@@ -63,7 +63,16 @@ async def execute(args):
                          indent=2, ensure_ascii=False))
         return 0
     from .bridge import Bridge
-    await Bridge(config, args.config.parent / ".state" / "panel.json").run()
+    from .runtime import start_health
+    server = dashboard.server if dashboard else start_health()
+    if server is None:
+        print("Vibe Bridge is already running")
+        return 0
+    try:
+        await Bridge(config, args.config.parent / ".state" / "panel.json", dashboard=dashboard).run()
+    finally:
+        server.shutdown()
+        server.server_close()
     return 0
 
 
@@ -71,8 +80,12 @@ def main():
     parser = argparse.ArgumentParser(description="Vibe Windows BLE voice and quota bridge")
     parser.add_argument("--version", action="version", version=f"Vibe {__version__}")
     parser.add_argument("command", choices=("init", "doctor", "scan", "run"), nargs="?", default="run")
+    parser.add_argument("--headless", action="store_true", help="Run without the Windows tray/settings window")
+    parser.add_argument("--show", action="store_true", help="Open the status window when the tray starts")
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[1] / "config.local.json")
     args = parser.parse_args()
+    if args.headless and args.show:
+        parser.error("Choose --headless or --show, not both")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if sys.platform != "win32":
         parser.error("This companion runs natively on Windows")
@@ -84,6 +97,9 @@ def main():
         parser.error("Windows COM MTA initialization failed")
     from bleak.exc import BleakError
     try:
+        if args.command == "run" and not args.headless:
+            from .desktop import run_desktop
+            return run_desktop(args, execute)
         return asyncio.run(execute(args))
     except KeyboardInterrupt:
         return 0

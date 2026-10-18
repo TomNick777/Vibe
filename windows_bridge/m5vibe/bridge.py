@@ -1,8 +1,10 @@
 import asyncio
 import logging
+import secrets
 import time
 from collections import deque
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 
 from bleak import BleakClient, BleakScanner
@@ -14,6 +16,7 @@ from sounddevice import PortAudioError
 from .audio import VirtualMicrophone
 from .codex import CodexRPC
 from .config import Config
+from .desktop_state import EXPRESSIONS, SETTING_KEYS
 from .grok import GrokUsage, GrokUsageError
 from .panel import PanelState
 from .protocol import (
@@ -43,7 +46,7 @@ async def discover(address="", timeout=10):
 
 
 class Bridge:
-    def __init__(self, config: Config, state_path: Path):
+    def __init__(self, config: Config, state_path: Path, dashboard=None):
         self.config = config
         self.state = PanelState(state_path)
         self.codex = CodexRPC(config.codex_command)
@@ -66,8 +69,55 @@ class Bridge:
         self.last_quota_poll = 0
         self.last_panel = 0
         self.last_ready = 0
+        self.dashboard = dashboard
+        self.refresh_requested = asyncio.Event()
+        self.reconnect_requested = False
+        self.expression = ""
+        self.expression_event = 0
+        self.expression_until = 0
         self.preroll = deque(maxlen=8)
         self.preroll_at = 0
+
+    def report(self, **values):
+        if self.dashboard:
+            self.dashboard.publish(**values)
+
+    async def desktop_action(self, action, value=None):
+        if action == "refresh":
+            self.refresh_requested.set()
+        elif action == "reconnect":
+            if self.recording:
+                raise ValueError("请结束录音后再重新连接")
+            self.reconnect_requested = True
+        elif action == "expression":
+            if value not in EXPRESSIONS:
+                raise ValueError("未知表情")
+            if not self.client or not self.client.is_connected:
+                raise ValueError("请先连接设备并打开 Vibe")
+            if self.recording:
+                raise ValueError("录音时不能试播表情")
+            self.expression = value
+            self.expression_event = secrets.randbelow(2**31 - 1) + 1
+            self.expression_until = time.monotonic() + 5
+            self.last_panel = 0
+        elif action == "settings":
+            if not isinstance(value, dict) or set(value) != SETTING_KEYS:
+                raise ValueError("设置字段不完整或不支持")
+            config = replace(self.config, **value)
+            config.validate()
+            config.save(self.dashboard.config_path)
+            self.config = config
+            self.last_panel = 0
+            self.refresh_requested.set()
+            self.report(settings={key: getattr(config, key) for key in SETTING_KEYS})
+        else:
+            raise ValueError("未知操作")
+
+    def pet_panel(self):
+        remaining = max(0, min(5000, int((self.expression_until - time.monotonic()) * 1000)))
+        return {"idle_enabled": self.config.idle_animations, "idle_seconds": self.config.idle_seconds,
+                "expression": self.expression if remaining else "", "event_id": self.expression_event,
+                "remaining_ms": remaining}
 
     async def write(self, uuid, data):
         async with self.write_lock:
@@ -80,9 +130,11 @@ class Bridge:
         await self.status({"type": "bridge_ready", "microphone_gate_enabled": self.config.microphone,
                            "microphone_ready": ready})
         self.mic_ready = ready
+        self.report(microphone=ready)
         self.last_ready = time.monotonic()
 
     async def voice(self, phase):
+        self.report(phase=phase)
         await self.status({"voice_active": phase in ("recording", "processing"), "phase": phase})
 
     def on_event(self, _characteristic, data):
@@ -235,11 +287,17 @@ class Bridge:
                 LOG.warning("X shared quota: %s", exc)
         else:
             self.state.grok_failure("X usage disabled")
+        self.report(codex_error=self.quota_error,
+                    x_error=self.state.data.get("grok_error", "") if self.config.grok_usage else "",
+                    quota=self.state.build(time.time(), self.threads, self.quota_error,
+                                           threads_at=getattr(self, "threads_at", 0)),
+                    quota_checked=time.time())
 
     async def send_panel(self):
         self.panel_sequence = (self.panel_sequence + 1) % 1_000_000_000
         panel = self.state.build(time.time(), self.threads, self.quota_error,
                                  threads_at=getattr(self, "threads_at", 0))
+        panel["pet"] = self.pet_panel()
         payload = min(240, self.client.mtu_size - 3)
         for chunk in panel_chunks(panel, self.panel_sequence, payload):
             if not self.events.empty():
@@ -273,7 +331,11 @@ class Bridge:
                     await client.start_notify(MIC_AUDIO, self.on_audio)
                     await self.prepare_microphone()
                 LOG.info("Vibe BLE connected; voice shortcuts use standard keyboard HID")
+                self.reconnect_requested = False
+                self.report(connection="connected", device=device.name or "Vibe", error="")
                 while client.is_connected:
+                    if self.reconnect_requested and not self.recording:
+                        break
                     now = time.monotonic()
                     if self.recording:
                         self.state.activity(time.time(), seconds=min(1, now - self.last_tick))
@@ -308,10 +370,14 @@ class Bridge:
                 self.microphone.close()
                 self.state.save()
                 self.client = None
+                self.report(connection="disconnected", microphone=False, phase="idle")
 
     async def run(self):
-        await self.poll_quota()
+        if self.dashboard:
+            self.dashboard.bind(self)
+            self.report(settings={key: getattr(self.config, key) for key in SETTING_KEYS})
         quota_task = asyncio.create_task(self.quota_loop())
+        self.refresh_requested.set()
         address = self.config.address or self.state.data.get("device_address", "")
         known_device = BLEDevice(address, "Vibe", None) if address else None
         try:
@@ -320,14 +386,17 @@ class Bridge:
                 if len(devices) > 1:
                     raise RuntimeError("Multiple StopWatch devices found; set address in config.local.json")
                 if not devices:
+                    self.report(connection="searching")
                     LOG.info("Waiting for Vibe-* or legacy M5Codex-*; open Vibe on StopWatch")
                     await asyncio.sleep(5)
                     continue
                 known_device = devices[0]
                 LOG.info("Connecting to Vibe at %s", known_device.address)
+                self.report(connection="connecting")
                 try:
                     await self.session(known_device)
                 except (RuntimeError, OSError, TimeoutError, BleakError, PortAudioError) as exc:
+                    self.report(connection="disconnected", microphone=False, error=str(exc) or type(exc).__name__)
                     LOG.warning("BLE session ended (%s): %s", type(exc).__name__, str(exc) or "no details")
                 await asyncio.sleep(5)
         finally:
@@ -339,5 +408,9 @@ class Bridge:
 
     async def quota_loop(self):
         while True:
-            await asyncio.sleep(self.config.quota_poll_seconds)
+            try:
+                await asyncio.wait_for(self.refresh_requested.wait(), self.config.quota_poll_seconds)
+            except TimeoutError:
+                pass
+            self.refresh_requested.clear()
             await self.poll_quota()

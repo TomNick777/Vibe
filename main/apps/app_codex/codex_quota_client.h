@@ -25,6 +25,11 @@ struct QuotaSnapshot {
     std::string grokbotWeeklyReset = "--";
     bool grokbotStale          = true;
     bool needsConfirmation    = false;
+    bool idleAnimations       = true;
+    uint32_t idleSeconds      = 18;
+    std::string expression    = "";
+    uint32_t expressionEvent   = 0;
+    uint32_t expressionTtlMs   = 0;
     std::string weeklyUsage    = "--";
     int weeklyDayStartLeftPct  = -1;
     int weeklySegmentStartLeftPct = -1;
