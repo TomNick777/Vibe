@@ -90,3 +90,32 @@ def panel_chunks(value: dict, sequence: int, max_payload: int = 180) -> list[byt
     if any(len(chunk) > max_payload for chunk in result):
         raise ValueError("Panel chunk exceeds ATT payload")
     return result
+
+
+def reply_chunks(raw: bytes, sequence: int, kind="ask_reply_chunk", max_payload=511) -> list[bytes]:
+    """1-based hex chunks, like panel_chunk, respecting both STATUS and ATT limits."""
+    if kind not in ("ask_reply_chunk", "ask_audio_chunk", "wifi_config") or not 0 <= sequence < 2**31:
+        raise ValueError("Invalid reply chunk header")
+    limit = 164000 if kind == "ask_audio_chunk" else 16 * 1024
+    if not raw or len(raw) > limit or max_payload > 511:
+        raise ValueError("Reply exceeds firmware limit")
+    size = (max_payload - 112) // 2
+    if size < 1:
+        raise ValueError("ATT payload is too small for reply chunks")
+    parts = (len(raw) + size - 1) // size
+    chunks = [json_bytes({"type": kind, "seq": sequence, "part": part + 1,
+                          "parts": parts, "data": raw[start:start + size].hex()})
+              for part, start in enumerate(range(0, len(raw), size))]
+    if any(len(chunk) > max_payload for chunk in chunks):
+        raise ValueError("Reply chunk exceeds ATT payload")
+    return chunks
+
+
+def audio_stream_chunks(raw: bytes, sequence: int, max_payload=511) -> list[bytes]:
+    """Binary STATUS writes: VA + uint32 sequence/byte offset + whole ADPCM blocks."""
+    block_bytes = ((max_payload - 10) // 164) * 164
+    if (not raw or len(raw) > 164000 or len(raw) % 164 or block_bytes < 164
+            or max_payload > 511 or not 0 <= sequence < 2**31):
+        raise ValueError("Invalid streaming audio or ATT payload")
+    return [struct.pack("<2sII", b"VA", sequence, offset) + raw[offset:offset + block_bytes]
+            for offset in range(0, len(raw), block_bytes)]

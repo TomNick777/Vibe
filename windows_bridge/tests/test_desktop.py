@@ -66,6 +66,33 @@ def test_status_is_a_detached_snapshot(tmp_path):
         state.submit("refresh")
 
 
+def test_theme_persists_without_touching_device_settings_or_refresh(tmp_path):
+    async def scenario():
+        path = tmp_path / "config.json"
+        bridge = Bridge(Config(idle_seconds=42, idle_expression_mask=63), tmp_path / "panel.json",
+                        DesktopState(path))
+        original_panel = bridge.pet_panel()
+        assert Config.load(path).desktop_theme == "classic"
+        for theme in ("brutalist", "classic"):
+            await bridge.desktop_action("theme", {"desktop_theme": theme})
+            assert Config.load(path).desktop_theme == theme
+            assert bridge.dashboard.snapshot()["settings"]["desktop_theme"] == theme
+            assert bridge.pet_panel() == original_panel
+            assert not bridge.refresh_requested.is_set()
+        original = path.read_bytes()
+        for patch in ({"desktop_theme": "unknown"}, {"desktop_theme": []},
+                      {"desktop_theme": "brutalist", "idle_seconds": 10}):
+            with pytest.raises(ValueError):
+                await bridge.desktop_action("theme", patch)
+            assert path.read_bytes() == original
+        # Older preference forms remain compatible and preserve the separate theme choice.
+        await bridge.desktop_action("theme", {"desktop_theme": "brutalist"})
+        await bridge.desktop_action("settings", {"idle_animations": True, "idle_seconds": 20,
+                                                "grok_usage": True, "quota_poll_seconds": 300})
+        assert Config.load(path).desktop_theme == "brutalist"
+    asyncio.run(scenario())
+
+
 def test_expression_math_returns_to_neutral_and_stays_in_redraw_region(tmp_path):
     root = Path(__file__).resolve().parents[2]
     compiler = root / ".tools/msys64/ucrt64/bin/g++.exe"
@@ -75,7 +102,17 @@ def test_expression_math_returns_to_neutral_and_stays_in_redraw_region(tmp_path)
     source.write_text('''#include "expression.h"
 #include <cassert>
 int main() {
-    for (int kind=0; kind<=7; ++kind) {
+    uint8_t cursor=0;
+    assert(vibe::nextIdle(0,cursor)==vibe::Expression::None);
+    for (int i=0; i<1000; ++i) assert(vibe::nextIdle(32,cursor)==vibe::Expression::Nod);
+    cursor=0;
+    for (int i=0; i<1000; ++i) {
+        assert(vibe::nextIdle(33,cursor)==vibe::Expression::Glance);
+        assert(vibe::nextIdle(33,cursor)==vibe::Expression::Nod);
+    }
+    for (int i=0; i<1000; ++i) assert(vibe::nextIdle(65536,cursor)==vibe::Expression::Combo);
+    assert(vibe::nextIdle(1u<<20,cursor)==vibe::Expression::None);
+    for (int kind=0; kind<=23; ++kind) {
         auto expression=static_cast<vibe::Expression>(kind);
         for (int ms=0; ms<=2800; ms+=10) {
             auto f=vibe::face(expression,ms/1000.0f);
@@ -100,3 +137,51 @@ int main() {
     subprocess.run([str(compiler), "-static", "-std=c++17", "-I", str(root / "main/apps/app_codex/view"),
                     str(source), "-o", str(executable)], check=True, capture_output=True, env=environment)
     subprocess.run([str(executable)], check=True, capture_output=True, env=environment)
+
+
+def test_expression_selection_persists_and_is_independent_of_preferences(tmp_path):
+    async def scenario():
+        path = tmp_path / "config.json"
+        bridge = Bridge(Config(), tmp_path / "panel.json", DesktopState(path))
+        assert bridge.pet_panel()["idle_mask"] == 31
+        for mask in (32, 0, 63):
+            await bridge.desktop_action("expressions", {"idle_expression_mask": mask})
+            assert Config.load(path).idle_expression_mask == mask
+            assert bridge.pet_panel()["idle_mask"] == mask
+            assert bridge.dashboard.snapshot()["settings"]["idle_expression_mask"] == mask
+        original = path.read_bytes()
+        for mask in (-1, 131072, True, "31"):
+            with pytest.raises(ValueError):
+                await bridge.desktop_action("expressions", {"idle_expression_mask": mask})
+            assert path.read_bytes() == original
+        await bridge.desktop_action("settings", {"idle_animations": False, "idle_seconds": 20,
+                                                "grok_usage": True, "quota_poll_seconds": 300})
+        assert bridge.config.idle_expression_mask == 63
+        assert not bridge.pet_panel()["idle_enabled"]
+    asyncio.run(scenario())
+
+
+def test_imported_catalogue_and_preview_only_guard(tmp_path):
+    from m5vibe.desktop_state import EXPRESSIONS
+    from m5vibe.expressions import ALL_IDLE_MASK, EXPRESSION_CATALOG, IDLE_EXPRESSIONS, PREVIEW_ONLY
+
+    assert len(EXPRESSION_CATALOG) == 23  # The 22 reference expressions plus the existing double blink.
+    assert len(EXPRESSIONS) == 23 and len(IDLE_EXPRESSIONS) == 17
+    assert ALL_IDLE_MASK == (1 << 17) - 1
+    assert set(EXPRESSIONS) - {"double_blink"} == {
+        "neutral", "wink", "curious", "happy", "laugh", "surprise", "drowsy", "sleep", "wake",
+        "glance", "shy", "puzzled", "nod", "shake", "sad", "listen", "thinking", "waiting",
+        "approval", "connected", "fault", "combo",
+    }
+    async def scenario():
+        bridge = Bridge(Config(), tmp_path / "panel.json", DesktopState(tmp_path / "config.json"))
+        bridge.client = SimpleNamespace(is_connected=True)
+        for index, (name, _, _) in enumerate(EXPRESSION_CATALOG):
+            await bridge.desktop_action("expression", name)
+            assert bridge.pet_panel()["expression"] == name
+            if name in PREVIEW_ONLY:
+                with pytest.raises(ValueError):
+                    await bridge.desktop_action("expressions", {"idle_expression_mask": 1 << index})
+        await bridge.desktop_action("expressions", {"idle_expression_mask": ALL_IDLE_MASK})
+        assert Config.load(bridge.dashboard.config_path).idle_expression_mask == ALL_IDLE_MASK
+    asyncio.run(scenario())

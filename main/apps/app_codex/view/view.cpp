@@ -22,13 +22,15 @@ void CodexView::applySnapshot(const codex::QuotaSnapshot& snapshot)
         const auto expression = vibe::expression(snapshot.expression.c_str());
         if (snapshot.expressionTtlMs && expression != vibe::Expression::None &&
             _state.bleConnected && _voice_mode == VoiceMode::Idle && !snapshot.processing &&
-            !snapshot.needsConfirmation && !_vibe_details_visible) {
+            !snapshot.needsConfirmation) {
             _vibe_expression = expression;
             _vibe_expression_started = now;
             _vibe_expression_until = now + std::min<uint32_t>(2800, snapshot.expressionTtlMs);
+            _vibe_next_idle = now + snapshot.idleSeconds * 1000;
         }
     }
-    if (snapshot.idleSeconds != _vibe_quota.idleSeconds || snapshot.idleAnimations != _vibe_quota.idleAnimations)
+    if (snapshot.idleSeconds != _vibe_quota.idleSeconds || snapshot.idleAnimations != _vibe_quota.idleAnimations ||
+        snapshot.idleExpressionMask != _vibe_quota.idleExpressionMask)
         _vibe_next_idle = now + snapshot.idleSeconds * 1000;
     _vibe_full_redraw = _vibe_full_redraw ||
         snapshot.valid != _vibe_quota.valid || snapshot.stale != _vibe_quota.stale ||
@@ -38,7 +40,6 @@ void CodexView::applySnapshot(const codex::QuotaSnapshot& snapshot)
         snapshot.fiveHourStale != _vibe_quota.fiveHourStale ||
         snapshot.grokbotWeeklyLeftPct != _vibe_quota.grokbotWeeklyLeftPct ||
         snapshot.grokbotStale != _vibe_quota.grokbotStale;
-    _vibe_details_dirty = true;
     _vibe_quota = snapshot;
     _vibe_panel_at = GetHAL().millis();
     _state.processing = snapshot.processing;
@@ -47,7 +48,6 @@ void CodexView::applySnapshot(const codex::QuotaSnapshot& snapshot)
 void CodexView::applyBleState(bool connected)
 {
     if (_state.bleConnected != connected) {
-        _vibe_details_dirty = true;
         _vibe_full_redraw = true;
         _state.bleConnected = connected;
         const auto now = GetHAL().millis();

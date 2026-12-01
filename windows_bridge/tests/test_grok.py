@@ -1,7 +1,7 @@
 import asyncio
 import json
 import urllib.error
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -98,6 +98,96 @@ def test_provider_accepts_valid_payload_without_persisting_credentials(tmp_path,
     reading = GrokUsage(auth).read()
     assert reading["left"] == 90 and "account" in reading
     assert "secret-test-token" not in json.dumps(reading) and "user_id" not in reading
+
+
+def renewable_auth(path, *, expires=60, user="user", key="old-token"):
+    path.write_text(json.dumps({"https://auth.x.ai::client": {
+        "key": key, "user_id": user, "refresh_token": "secret-refresh-token",
+        "expires_at": (datetime.now(UTC) + timedelta(seconds=expires)).isoformat(),
+    }}))
+
+
+def live_billing():
+    body = billing()
+    now = datetime.now(UTC)
+    body["config"]["currentPeriod"].update(start=(now - timedelta(days=1)).isoformat(),
+                                            end=(now + timedelta(days=6)).isoformat())
+    return body
+
+
+def test_expiring_token_is_renewed_before_billing(tmp_path, monkeypatch):
+    auth = tmp_path / "auth.json"
+    renewable_auth(auth)
+    renewals = []
+
+    def renew(path):
+        renewals.append(path)
+        renewable_auth(path, expires=21600, key="new-token")
+
+    monkeypatch.setattr("m5vibe.grok.renew_login", renew)
+    provider = GrokUsage(auth)
+    def request(account):
+        assert account["key"] == "new-token"
+        return live_billing()
+    monkeypatch.setattr(provider, "_billing", request)
+    assert provider.read()["left"] == 90
+    assert renewals == [auth]
+    provider.read()
+    assert renewals == [auth]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_rejected_token_retries_once_after_official_renewal(tmp_path, monkeypatch, status):
+    auth = tmp_path / "auth.json"
+    renewable_auth(auth, expires=21600)
+    monkeypatch.setattr("m5vibe.grok.renew_login", lambda path: renewable_auth(path, key="new-token"))
+    provider = GrokUsage(auth)
+    keys = []
+    def request(account):
+        keys.append(account["key"])
+        if len(keys) == 1:
+            raise urllib.error.HTTPError(BILLING_URL, status, "secret upstream error", {}, None)
+        return live_billing()
+    monkeypatch.setattr(provider, "_billing", request)
+    assert provider.read()["left"] == 90
+    assert keys == ["old-token", "new-token"]
+
+
+def test_unrenewable_token_does_not_loop_or_expose_server_error(tmp_path, monkeypatch):
+    auth = tmp_path / "auth.json"
+    renewable_auth(auth, expires=21600)
+    renewals = []
+    monkeypatch.setattr("m5vibe.grok.renew_login", lambda path: renewals.append(path))
+    provider = GrokUsage(auth)
+    def request(account):
+        raise urllib.error.HTTPError(BILLING_URL, 401, "secret upstream error", {}, None)
+    monkeypatch.setattr(provider, "_billing", request)
+    with pytest.raises(GrokUsageError, match="HTTP 401") as error:
+        provider.read()
+    assert renewals == [auth] and error.value.keep_cache
+    assert "secret" not in str(error.value)
+
+
+def test_renewal_account_change_discards_old_cache_identity(tmp_path, monkeypatch):
+    auth = tmp_path / "auth.json"
+    renewable_auth(auth)
+    monkeypatch.setattr("m5vibe.grok.renew_login", lambda path: renewable_auth(path, user="different"))
+    provider = GrokUsage(auth)
+    with pytest.raises(GrokUsageError, match="account changed") as error:
+        provider.read()
+    assert provider.account is None and not error.value.keep_cache
+
+
+def test_renewal_failure_preserves_same_account_cache(tmp_path, monkeypatch):
+    auth = tmp_path / "auth.json"
+    renewable_auth(auth)
+    def fail(path):
+        raise RuntimeError("Grok CLI sign-in renewal unavailable")
+    monkeypatch.setattr("m5vibe.grok.renew_login", fail)
+    provider = GrokUsage(auth)
+    with pytest.raises(GrokUsageError, match="renewal unavailable") as error:
+        provider.read()
+    assert error.value.keep_cache and provider.account
 
 
 def test_cache_offline_expiry_and_account_isolation(tmp_path):

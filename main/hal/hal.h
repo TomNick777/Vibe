@@ -189,7 +189,7 @@ public:
     int getSpeakerVolume(bool loadFromSettings = false);
     int getAudioSampleRate();
     void audioRecord(std::vector<int16_t>& data, uint16_t durationMs, float gain = 30.0f);
-    void audioPlay(std::vector<int16_t>& data, bool async = true);
+    void audioPlay(std::vector<int16_t>& data, bool async = true, bool appendSilence = true);
 
     struct AudioSpectrumFrame {
         static constexpr std::size_t bandCount = 20;

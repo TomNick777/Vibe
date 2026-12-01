@@ -7,6 +7,7 @@
 #include <apps/common/status_bar/status_bar.h>
 #include <assets/assets.h>
 #include <hal/ble_bridge.h>
+#include <hal/wifi_voice.h>
 #include <hal/hal.h>
 #include <mooncake.h>
 #include <mooncake_log.h>
@@ -35,6 +36,7 @@ void AppCodex::onOpen()
 
     _key_manager = std::make_unique<input::KeyManager>();
     ble_bridge::set_enabled(true);
+    wifi_voice::set_enabled(true);
     _applied_quota_sequence = 0;
     _applied_ble_status_sequence = 0;
     // Re-apply the current host state after the app opens. The Bridge can
@@ -46,6 +48,8 @@ void AppCodex::onOpen()
     _voice_active = false;
     _applied_voice_active = false;
     _confirm_long_sent = false;
+    _ask_keys_suppressed = false;
+    _ask_button_active = false;
     _confirm_routes_to_primary = false;
     _voice_session_interrupted = false;
     _voice_start_gate.cancel();
@@ -86,6 +90,7 @@ void AppCodex::onRunning()
         }
     }
 
+    wifi_voice::select(_view && _view->grokVoiceMode());
     handleBluetoothKeys();
     pollPendingVoiceStart(GetHAL().millis());
     const uint32_t now = GetHAL().millis();
@@ -110,6 +115,10 @@ void AppCodex::onRunning()
         mclog::tagInfo(getAppInfo().name, "Voice interruption haptic 2/2");
     }
     const uint32_t host_voice_sequence = ble_bridge::host_voice_sequence();
+    if (ble_bridge::ask_status() == "recording" && ble_bridge::ask_busy()) {
+        _voice_session_interrupted = false;
+        _fault_first_vibration_at_ms = _fault_second_vibration_at_ms = 0;
+    }
     if (ble_bridge::host_voice_valid() && host_voice_sequence != _applied_host_voice_sequence) {
         const auto previous_mode = _voice_mode;
         _voice_active = ble_bridge::host_voice_active();
@@ -140,13 +149,15 @@ void AppCodex::onRunning()
         if (_voice_session_interrupted) {
             _voice_active = false;
         }
-        ble_bridge::set_voice_capture_active(_voice_mode == view::CodexView::VoiceMode::Recording);
+        if (ble_bridge::ask_status() != "recording") {
+            ble_bridge::set_voice_capture_active(_voice_mode == view::CodexView::VoiceMode::Recording);
+        }  // Ask starts only after the Bridge consumes its mode/id event.
         _applied_host_voice_sequence = host_voice_sequence;
         mclog::tagDebug(getAppInfo().name, "Typeless host voice correction: {}", _voice_active);
     }
 
     if (_voice_mode == view::CodexView::VoiceMode::Processing &&
-        now - _voice_mode_since_ms > 5000) {
+        now - _voice_mode_since_ms > 5000 && !ble_bridge::ask_busy()) {
         _voice_active = false;
         _voice_mode = view::CodexView::VoiceMode::Idle;
         _voice_mode_since_ms = now;
@@ -164,8 +175,8 @@ void AppCodex::onRunning()
     const auto quota_snapshot = _quota_client.snapshot();
     const bool quota_changed = quota_snapshot.sequence != 0 &&
                                quota_snapshot.sequence != _applied_quota_sequence;
-    const bool ble_connected = ble_bridge::is_connected();
-    const uint32_t ble_status_sequence = ble_bridge::host_status_sequence();
+    const bool ble_connected = wifi_voice::selected() ? wifi_voice::ready() : ble_bridge::is_connected();
+    const uint32_t ble_status_sequence = ble_bridge::host_status_sequence() ^ wifi_voice::sequence();
     const bool ble_changed = ble_connected != _applied_ble_connected ||
                              ble_status_sequence != _applied_ble_status_sequence;
     const bool voice_changed = _voice_active != _applied_voice_active ||
@@ -183,6 +194,8 @@ void AppCodex::onRunning()
     LvglLockGuard lock;
 
     if (_view) {
+        _view->setModeSwitchBlocked(_voice_start_gate.pending() || _voice_active ||
+                                    _confirm_routes_to_primary || _primary_input_down_ms != 0);
         if (quota_changed) {
             _view->applySnapshot(quota_snapshot);
             _applied_quota_sequence = quota_snapshot.sequence;
@@ -218,7 +231,9 @@ void AppCodex::enterVoiceInterrupted(uint32_t now)
     if (_voice_session_interrupted) {
         return;
     }
-    if (_voice_active || _primary_input_down_ms != 0) ble_bridge::cancel_voice_input();
+    if (ble_bridge::ask_status().empty() && (_voice_active || _primary_input_down_ms != 0)) {
+        ble_bridge::cancel_voice_input();
+    }
     _primary_input_down_ms = 0;
     _voice_session_interrupted = true;
     _voice_active = false;
@@ -359,6 +374,36 @@ void AppCodex::pollPendingVoiceStart(uint32_t now)
 void AppCodex::handleBluetoothKeys()
 {
     auto& hal = GetHAL();
+    // Release must precede the busy guard: the active Ask capture is itself busy.
+    if (_ask_button_active) {
+        if (hal.btnA.wasReleased() || !hal.btnA.isPressed()) {
+            ble_bridge::end_ask();
+            _ask_button_active = false;
+        }
+        return;
+    }
+    if (_view && _view->grokVoiceMode()) {
+        if (hal.btnA.wasPressed() && !hal.btnB.isPressed()) {
+            _ask_button_active = ble_bridge::begin_ask();
+            if (_ask_button_active) {
+                _voice_session_interrupted = false;
+                _fault_first_vibration_at_ms = _fault_second_vibration_at_ms = 0;
+                GetHAL().vibrate(55, 75);
+            } else {
+                GetHAL().vibrate(90, 120);
+            }
+        }
+        // B and failed/short presses must never leak HID input in Grok mode.
+        return;
+    }
+    if (ble_bridge::ask_busy()) {
+        _ask_keys_suppressed = true;
+        return;
+    }
+    if (_ask_keys_suppressed) {
+        if (!hal.btnA.isPressed() && !hal.btnB.isPressed()) _ask_keys_suppressed = false;
+        return;
+    }
 
     if (hal.btnA.wasPressed()) {
         handlePrimaryInputDown("A");
@@ -436,7 +481,9 @@ void AppCodex::onClose()
 {
     mclog::tagInfo(getAppInfo().name, "on close");
 
-    if (_voice_active || _confirm_routes_to_primary) {
+    const bool asking = ble_bridge::ask_busy();
+    ble_bridge::end_ask(true);
+    if (!asking && (_voice_active || _confirm_routes_to_primary)) {
         ble_bridge::send_typeless_option(ble_bridge::ButtonAction::Up);
     }
     ble_bridge::set_voice_capture_active(false);
@@ -454,6 +501,7 @@ void AppCodex::onClose()
     _last_battery_check_ms = 0;
     _last_status_bar_update_ms = 0;
     _quota_client.stop();
+    wifi_voice::set_enabled(false);
     ble_bridge::set_enabled(false);
 
     LvglLockGuard lock;

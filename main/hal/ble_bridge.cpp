@@ -4,6 +4,13 @@
 #include "ble_bridge.h"
 #include "ble_keyboard_hid.h"
 #include "ble_microphone.h"
+#include "wifi_voice.h"
+#include "ask_reply_audio.h"
+#include "reply_assembly.h"
+#include "ima_adpcm.h"
+#include <cJSON.h>
+#include <esp_heap_caps.h>
+#include <esp_random.h>
 
 #include <apps/app_codex/codex_config.h>
 #include "hal.h"
@@ -102,6 +109,8 @@ const char kPnpId[8] = {
 std::atomic<bool> g_enabled{false};
 std::recursive_mutex g_bridge_mutex;
 std::atomic<bool> g_started{false};
+bool g_initialized = false;
+bool g_host_launched = false;
 std::atomic<bool> g_connected{false};
 bool g_paired = false;
 bool g_advertising = false;
@@ -145,6 +154,24 @@ std::string g_shake_action = "Clear Input";
 bool g_host_config_loaded = false;
 bool g_host_microphone_gate_enabled = true;
 bool g_host_microphone_ready = false;
+bool g_ask_ready = false;  // Per connection only, never persisted.
+std::string g_ask_status;
+uint32_t g_ask_id = 0;
+bool g_ask_capture = false;
+uint32_t g_ask_waiting_at = 0;
+std::string g_reply_text;
+uint32_t g_reply_sequence = 0;
+int g_reply_wire_seq = -1;
+ask_reply::TextAssembly g_reply_assembly;
+ask_reply::TextAssembly g_wifi_assembly;
+uint8_t* g_reply_audio = nullptr;
+size_t g_reply_audio_size = 0, g_reply_audio_used = 0, g_reply_audio_samples = 0;
+int g_reply_audio_seq = -1, g_reply_audio_part = 1, g_reply_audio_parts = 0;
+uint32_t g_reply_audio_at = 0;
+int g_stream_audio_seq = -1;
+size_t g_stream_audio_used = 0, g_stream_audio_size = 0;
+bool g_stream_audio_failed = false;
+uint32_t g_stream_audio_at = 0;
 int g_panel_seq = -1;
 int g_panel_expected_parts = 0;
 int g_panel_next_part = 1;
@@ -155,6 +182,31 @@ uint8_t g_last_report[8] = {};
 void advertise();
 bool send_keyboard_report(uint8_t modifier, uint8_t keycode);
 void release_keyboard();
+bool notify_bridge_event(const char* text);
+
+void reset_reply_audio()
+{
+    heap_caps_free(g_reply_audio);
+    g_reply_audio = nullptr;
+    g_reply_audio_size = g_reply_audio_used = g_reply_audio_samples = 0;
+    g_reply_audio_seq = -1;
+    g_reply_audio_part = 1;
+    g_reply_audio_parts = 0;
+    g_reply_audio_at = 0;
+}
+
+void reset_replies()
+{
+    reset_reply_audio();
+    // BLE reconnects must not interrupt the independent Wi-Fi player.
+    if (!wifi_voice::selected()) ask_reply_audio::cancel();
+    g_stream_audio_seq = -1;
+    g_stream_audio_used = g_stream_audio_size = 0;
+    g_reply_assembly.reset();
+    g_reply_text.clear();
+    g_reply_wire_seq = -1;
+    g_ask_waiting_at = 0;
+}
 
 void set_host_status(const char* status)
 {
@@ -606,6 +658,113 @@ void apply_panel_payload(const std::string& payload)
     }
 }
 
+bool apply_reply_payload(const std::string& payload, const std::string& type)
+{
+    const int seq = json_int_field(payload, "seq");
+    const int part = json_int_field(payload, "part");
+    const int parts = json_int_field(payload, "parts");
+    if (type == "ask_reply_chunk") {
+        if (part == 1) {
+            reset_reply_audio();
+            ask_reply_audio::cancel();
+        }
+        if (!g_reply_assembly.accept(seq, part, parts, json_string_field(payload, "data"))) return false;
+        if (part != parts) return true;
+        const auto& raw = g_reply_assembly.data;
+        cJSON* root = cJSON_ParseWithLength(raw.c_str(), raw.size() + 1);
+        const cJSON* kind = cJSON_GetObjectItemCaseSensitive(root, "type");
+        const cJSON* text = cJSON_GetObjectItemCaseSensitive(root, "text");
+        const cJSON* id = cJSON_GetObjectItemCaseSensitive(root, "id");
+        const bool valid = cJSON_IsString(kind) && std::string(kind->valuestring) == "ask_reply" &&
+            cJSON_IsString(text) && cJSON_IsString(id) && strlen(id->valuestring) > 0 && strlen(id->valuestring) <= 96 &&
+            strlen(text->valuestring) <= 12288 && ask_reply::valid_utf8(text->valuestring);
+        if (valid) {
+            g_reply_text = text->valuestring;
+            ++g_reply_sequence;
+            g_reply_wire_seq = seq;
+            g_ask_status = "reply";
+            g_ask_waiting_at = 0;
+        }
+        cJSON_Delete(root);
+        g_reply_assembly.reset();
+        return valid;
+    }
+    int ack_part = part;
+    bool valid = false;
+    if (type == "ask_stream_begin") {
+        ack_part = 0;
+        const int size = json_int_field(payload, "size"), samples = json_int_field(payload, "samples");
+        valid = seq >= 0 && seq == g_reply_wire_seq && !g_ask_capture && size > 0 && samples > 0 &&
+            ask_reply_audio::begin_stream(size, samples);
+        if (valid) {
+            g_stream_audio_seq = seq;
+            g_stream_audio_used = 0;
+            g_stream_audio_size = size;
+            g_stream_audio_failed = false;
+            g_stream_audio_at = GetHAL().millis();
+        }
+    } else if (type == "ask_stream_fence" || type == "ask_stream_end") {
+        ack_part = json_int_field(payload, "offset", -1);
+        valid = seq == g_stream_audio_seq && !g_stream_audio_failed && ack_part >= 0 &&
+            static_cast<size_t>(ack_part) == g_stream_audio_used;
+        if (valid && type == "ask_stream_end") {
+            valid = g_stream_audio_used == g_stream_audio_size && ask_reply_audio::finish_stream();
+            g_stream_audio_seq = -1;
+        }
+        if (!valid) { g_stream_audio_failed = true; ask_reply_audio::cancel(); }
+        g_stream_audio_at = GetHAL().millis();
+    } else if (type == "ask_audio_begin") {
+        ack_part = 0;
+        reset_reply_audio();
+        const int size = json_int_field(payload, "size");
+        const int samples = json_int_field(payload, "samples");
+        valid = seq >= 0 && seq == g_reply_wire_seq && !g_ask_capture && !ask_reply_audio::busy() &&
+            size > 0 && size <= ask_reply_audio::kMaxBytes && samples > 0 && samples <= ask_reply_audio::kMaxSamples &&
+            size == ((samples + 319) / 320) * 164 && parts > 0 && parts <= size;
+        if (valid) {
+            g_reply_audio = static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            valid = g_reply_audio != nullptr;
+            if (valid) {
+                g_reply_audio_size = size;
+                g_reply_audio_samples = samples;
+                g_reply_audio_seq = seq;
+                g_reply_audio_parts = parts;
+            }
+        }
+    } else if (type == "ask_audio_chunk") {
+        const auto data = json_string_field(payload, "data");
+        valid = g_reply_audio && seq == g_reply_audio_seq && part == g_reply_audio_part &&
+            part <= parts && parts == g_reply_audio_parts &&
+            ask_reply::decode_hex(data, g_reply_audio + g_reply_audio_used, g_reply_audio_size - g_reply_audio_used);
+        if (valid) {
+            g_reply_audio_used += data.size() / 2;
+            ++g_reply_audio_part;
+        }
+    } else if (type == "ask_audio_end") {
+        ack_part = g_reply_audio_parts + 1;
+        valid = g_reply_audio && seq == g_reply_audio_seq && g_reply_audio_used == g_reply_audio_size &&
+            g_reply_audio_part == g_reply_audio_parts + 1;
+        if (valid) {
+            int16_t samples[320];
+            for (size_t offset = 0; offset < g_reply_audio_size; offset += 164)
+                valid = valid && ima_adpcm::decode(g_reply_audio + offset, 164, samples);
+        }
+        if (valid && ask_reply_audio::queue(g_reply_audio, g_reply_audio_size, g_reply_audio_samples)) {
+            g_reply_audio = nullptr;  // Worker now owns PSRAM; never free it on disconnect.
+        } else {
+            valid = false;
+        }
+        reset_reply_audio();
+    }
+    if (!valid) reset_reply_audio();
+    else if (g_reply_audio) g_reply_audio_at = GetHAL().millis();
+    char ack[112];
+    snprintf(ack, sizeof(ack), "{\"type\":\"ask_audio_ack\",\"seq\":%d,\"part\":%d,\"ok\":%s}",
+             seq, ack_part, valid ? "true" : "false");
+    notify_bridge_event(ack);
+    return valid;
+}
+
 void apply_voice_payload(const std::string& payload)
 {
     const std::string lower = lowercase(payload);
@@ -624,6 +783,20 @@ void apply_voice_payload(const std::string& payload)
 
     mark_companion_ready();
     const std::string payload_type = json_string_field(payload, "type");
+    if (payload_type == "bridge_ready") {
+        // Old Bridges omit this capability: their ready heartbeat disables Ask.
+        g_ask_ready = payload.find("\"ask_ready\":true") != std::string::npos;
+    }
+    if (payload_type == "ask_state") {
+        const auto status = json_string_field(payload, "ask_status");
+        if (status == "recording" || status == "processing" || status == "sent" || status == "failed" ||
+            status == "waiting" || status == "reply" || status == "no_reply") {
+            g_ask_status = status;
+            g_ask_waiting_at = status == "waiting" ? GetHAL().millis() : 0;
+            if (status != "recording") g_ask_capture = false;
+            ++g_host_status_sequence;
+        }
+    }
     if (payload_type == "codex_tasks" || payload_type == "codex_task") {
         apply_codex_tasks_payload(payload);
         return;
@@ -711,6 +884,10 @@ void apply_voice_payload(const std::string& payload)
         active = true;
         phase = ble_bridge::VoicePhase::Processing;
         parsed = true;
+    } else if (lower.find("\"phase\":\"recording\"") != std::string::npos) {
+        active = true;
+        phase = ble_bridge::VoicePhase::Recording;
+        parsed = true;
     } else if (contains_any(lower, {"\"voice_active\":true", "\"active\":true", "voice_active=1", "active=1", "recording", "listening"})) {
         active = true;
         if (phase != ble_bridge::VoicePhase::Processing) {
@@ -778,12 +955,47 @@ int bridge_access(uint16_t, uint16_t, ble_gatt_access_ctxt* ctxt, void*)
                 return BLE_ATT_ERR_UNLIKELY;
             }
             buffer[out_len] = '\0';
+            if (out_len >= 10 && buffer[0] == 'V' && buffer[1] == 'A') {
+                const auto* raw = reinterpret_cast<const uint8_t*>(buffer);
+                uint32_t seq = 0, offset = 0;
+                for (int i = 0; i < 4; ++i) {
+                    seq |= uint32_t(raw[2 + i]) << (8 * i);
+                    offset |= uint32_t(raw[6 + i]) << (8 * i);
+                }
+                const bool valid = g_stream_audio_seq >= 0 && seq == uint32_t(g_stream_audio_seq) &&
+                    !g_stream_audio_failed && offset == g_stream_audio_used &&
+                    ask_reply_audio::append_stream(offset, raw + 10, out_len - 10);
+                if (valid) { g_stream_audio_used += out_len - 10; g_stream_audio_at = GetHAL().millis(); }
+                else { g_stream_audio_failed = true; ask_reply_audio::cancel(); }
+                return valid ? 0 : BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            }
+            const std::string payload(buffer, out_len);
+            const auto type = json_string_field(payload, "type");
+            if (type == "wifi_config") {
+                if (!g_paired) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+                const int seq = json_int_field(payload, "seq");
+                const int part = json_int_field(payload, "part");
+                const int parts = json_int_field(payload, "parts");
+                if (!g_wifi_assembly.accept(seq, part, parts, json_string_field(payload, "data")))
+                    return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+                if (part == parts) {
+                    const bool ok = wifi_voice::configure(g_wifi_assembly.data);
+                    g_wifi_assembly.reset();
+                    return ok ? 0 : BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+                }
+                return 0;
+            }
+            if (type == "ask_reply_chunk" || type == "ask_audio_begin" || type == "ask_audio_chunk" || type == "ask_audio_end" ||
+                type == "ask_stream_begin" || type == "ask_stream_fence" || type == "ask_stream_end")
+                return apply_reply_payload(payload, type) ? 0 : BLE_ATT_ERR_VALUE_NOT_ALLOWED;
             apply_voice_payload(std::string(buffer));
             return 0;
         }
 
         if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
-            const char* state = g_host_voice_active ? "{\"voice_active\":true}" : "{\"voice_active\":false}";
+            const char* state = g_host_voice_active ?
+                "{\"voice_active\":true,\"ask_reply\":true,\"ask_reply_audio\":true,\"ask_audio_stream\":true,\"wifi_voice\":true}" :
+                "{\"voice_active\":false,\"ask_reply\":true,\"ask_reply_audio\":true,\"ask_audio_stream\":true,\"wifi_voice\":true}";
             return os_mbuf_append(ctxt->om, state, strlen(state)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
     }
@@ -938,6 +1150,9 @@ int gap_event(ble_gap_event* event, void*)
             // Readiness belongs to this GATT generation; never reuse the last
             // connection's successful handshake.
             g_host_microphone_ready = false;
+            g_ask_ready = g_ask_capture = false;
+            g_ask_status.clear();
+            reset_replies();
             update_ble_battery_level();
             set_host_status("BLE connected");
             ESP_LOGI(kTag, "connected: handle=%d", event->connect.conn_handle);
@@ -958,6 +1173,9 @@ int gap_event(ble_gap_event* event, void*)
         g_paired = false;
         g_bridge_event_subscribed = false;
         g_host_microphone_ready = false;
+        g_ask_ready = g_ask_capture = false;
+        g_ask_status.clear();
+        reset_replies();
         g_companion_ready_tick = 0;
         g_companion_limited = false;
         g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -1347,6 +1565,8 @@ void start_ble()
         return;
     }
 
+    g_initialized = true;
+
     ble_hs_cfg.reset_cb = reset_callback;
     ble_hs_cfg.sync_cb = sync_callback;
     ble_hs_cfg.gatts_register_cb = register_callback;
@@ -1370,6 +1590,7 @@ void start_ble()
         set_host_status("BLE host failed");
         return;
     }
+    g_host_launched = true;
 
     g_status_text = "BLE HID starting";
     set_host_status("BLE starting");
@@ -1380,6 +1601,15 @@ void start_ble()
 
 namespace ble_bridge {
 
+void ingest_wifi_panel(const std::string& json)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_bridge_mutex);
+    g_host_panel_json = json;
+    g_host_panel_valid = true;
+    ++g_host_panel_sequence;
+    apply_panel_time(json);
+}
+
 void set_enabled(bool enabled)
 {
     if (enabled) {
@@ -1387,6 +1617,9 @@ void set_enabled(bool enabled)
             std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
             g_host_microphone_gate_enabled = true;
             g_host_microphone_ready = false;
+            g_ask_ready = g_ask_capture = false;
+            g_ask_status.clear();
+            reset_replies();
             g_host_voice_valid = false;
             g_host_panel_valid = false;
             g_host_codex_tasks_valid = false;
@@ -1399,6 +1632,7 @@ void set_enabled(bool enabled)
         std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
         // Stop the session while retaining the initialized host/services so
         // reopening the app does not re-register GATT or lose bonded state.
+        reset_replies();
         g_enabled = false;
         release_keyboard();
         ble_microphone::on_disconnected();
@@ -1462,15 +1696,99 @@ bool microphone_voice_ready()
 
 void set_voice_capture_active(bool active)
 {
+    if (wifi_voice::selected()) return;
     if (active) {
+        ask_reply_audio::cancel();
         ble_microphone::begin_voice_input();
     } else {
         ble_microphone::end_voice_input();
     }
 }
 
+bool ask_available()
+{
+    if (wifi_voice::selected()) return wifi_voice::ready();
+    std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
+    return g_connected && g_ask_ready && g_bridge_event_subscribed && ble_microphone::voice_transport_ready();
+}
+
+bool ask_busy()
+{
+    if (wifi_voice::selected()) return wifi_voice::busy();
+    std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
+    return g_ask_status == "recording" || g_ask_status == "processing";
+}
+
+std::string ask_status()
+{
+    if (wifi_voice::selected()) return wifi_voice::status();
+    std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
+    const uint32_t now = GetHAL().millis();
+    if (g_ask_status == "waiting" && now - g_ask_waiting_at >= 60000) {
+        g_ask_status = "no_reply";
+        g_ask_waiting_at = 0;
+    }
+    if (g_reply_audio && now - g_reply_audio_at >= 15000) reset_reply_audio();
+    if (g_stream_audio_seq >= 0 && now - g_stream_audio_at >= 8000) {
+        ask_reply_audio::cancel(); g_stream_audio_seq = -1;
+    }
+    return g_ask_status;
+}
+
+std::string ask_reply_text()
+{
+    if (wifi_voice::selected()) return wifi_voice::reply_text();
+    std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
+    return g_reply_text;
+}
+
+uint32_t ask_reply_sequence()
+{
+    if (wifi_voice::selected()) return wifi_voice::reply_sequence();
+    std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
+    return g_reply_sequence;
+}
+
+bool begin_ask()
+{
+    if (wifi_voice::selected()) return wifi_voice::begin();
+    std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
+    if (!ask_available() || ask_busy()) return false;
+    reset_replies();
+    if (g_ask_id == 0) g_ask_id = esp_random();  // Avoid reusing ids after a device reboot.
+    if (++g_ask_id == 0) ++g_ask_id;
+    const auto event = "{\"type\":\"ask\",\"action\":\"start\",\"id\":" + std::to_string(g_ask_id) + "}";
+    if (!notify_bridge_event(event.c_str())) return false;
+    ble_microphone::clear_voice_session_interruption();
+    g_ask_capture = true;
+    g_ask_status = "recording";
+    g_host_voice_valid = g_host_voice_active = true;
+    g_host_voice_phase = VoicePhase::Recording;
+    ++g_host_voice_sequence;
+    ++g_host_status_sequence;
+    return true;  // No HID key is sent for Ask.
+}
+
+void end_ask(bool cancel)
+{
+    if (wifi_voice::selected()) { wifi_voice::end(cancel); return; }
+    std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
+    if (!g_ask_capture) return;
+    const auto event = "{\"type\":\"ask\",\"action\":\"" + std::string(cancel ? "cancel" : "stop") +
+                       "\",\"id\":" + std::to_string(g_ask_id) + "}";
+    const bool sent = notify_bridge_event(event.c_str());
+    g_ask_capture = false;
+    g_ask_status = cancel || !sent ? "failed" : "processing";
+    g_host_voice_active = !cancel && sent;
+    g_host_voice_phase = cancel || !sent ? VoicePhase::Interrupted : VoicePhase::Processing;
+    ++g_host_voice_sequence;
+    ++g_host_status_sequence;
+    ble_microphone::end_voice_input();
+}
+
 bool voice_session_interrupted()
 {
+    if (wifi_voice::selected()) return wifi_voice::status() == "failed";
     return ble_microphone::voice_session_interrupted();
 }
 
@@ -1487,6 +1805,7 @@ void clear_voice_session_interruption()
 void send_typeless_option(ButtonAction action)
 {
     std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
+    if (action == ButtonAction::Down) g_ask_status.clear();
     load_host_input_config();
     if (action == ButtonAction::Down) {
         notify_bridge_event("input_primary_down");
@@ -1584,24 +1903,28 @@ uint32_t host_status_sequence()
 
 bool host_voice_valid()
 {
+    if (wifi_voice::selected()) return true;
     std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
     return g_host_voice_valid;
 }
 
 bool host_voice_active()
 {
+    if (wifi_voice::selected()) return wifi_voice::busy();
     std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
     return g_host_voice_active;
 }
 
 VoicePhase host_voice_phase()
 {
+    if (wifi_voice::selected()) return wifi_voice::status() == "recording" ? VoicePhase::Recording : wifi_voice::status() == "processing" ? VoicePhase::Processing : wifi_voice::status() == "failed" ? VoicePhase::Interrupted : VoicePhase::Idle;
     std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
     return g_host_voice_phase;
 }
 
 uint32_t host_voice_sequence()
 {
+    if (wifi_voice::selected()) return 0x80000000u | wifi_voice::sequence();
     std::lock_guard<std::recursive_mutex> state_lock(g_bridge_mutex);
     return g_host_voice_sequence;
 }

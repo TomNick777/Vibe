@@ -24,4 +24,8 @@ private:
     std::uint8_t step_index_ = 0;
 };
 
+// Reply wire block: little-endian int16 predictor, index, reserved=0,
+// then the same 160 low-nibble-first bytes as Encoder::Block.
+bool decode(const uint8_t* block, std::size_t bytes, int16_t* samples);
+
 }  // namespace ima_adpcm

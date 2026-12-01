@@ -1,12 +1,11 @@
-"""Thread boundary between the tray UI and the BLE event loop. No credentials cross it."""
+"""Thread boundary between tray UI and transport workers. Snapshots contain no credentials."""
 import asyncio
 import threading
 from copy import deepcopy
 
-EXPRESSIONS = {
-    "wink": "俏皮眨眼", "curious": "好奇歪头", "happy": "开心弯眼",
-    "glance": "左顾右盼", "double_blink": "双眨", "nod": "轻轻点头",
-}
+from .expressions import EXPRESSION_CATALOG
+
+EXPRESSIONS = {key: title for key, title, _ in EXPRESSION_CATALOG}
 SETTING_KEYS = {"idle_animations", "idle_seconds", "grok_usage", "quota_poll_seconds"}
 
 

@@ -10,6 +10,25 @@ from .config import Config
 from .panel import weekly_window
 
 
+async def ask_doctor(config):
+    from .ask import AskError
+    from .grokbot_voice import SubscriptionVoice
+
+    error = config.ask_config_error()
+    if error:
+        return {"ask": "unavailable", "ask_message": error,
+                "ask_transcriber": "native Grok Bot subscription voice (cloud audio)",
+                "ask_reply": "problem", "ask_reply_message": "Native voice not configured"}
+    try:
+        await asyncio.to_thread(SubscriptionVoice(config.grokbot_voice_agent_id, lambda *args: None).check)
+        return {"ask": "ready", "ask_message": "Native desktop login ready; doctor does not start a voice call",
+                "ask_transcriber": "native Grok Bot subscription voice (cloud audio)",
+                "ask_reply": "ready", "ask_reply_message": "Native voice ready"}
+    except AskError as exc:
+        return {"ask": "unavailable", "ask_message": str(exc), "ask_transcriber": "unavailable",
+                "ask_reply": "problem", "ask_reply_message": "Native voice not ready"}
+
+
 async def doctor(config):
     import sounddevice as sd
 
@@ -17,6 +36,7 @@ async def doctor(config):
     from .codex import CodexRPC
     from .grok import GrokUsage, GrokUsageError
     result = {"platform": sys.platform, "audio": "unavailable", "codex": "unavailable"}
+    result.update(await ask_doctor(config))
     try:
         output, capture = cable_devices()
         result.update(audio="ready", virtual_output=sd.query_devices(output)["name"],
@@ -44,15 +64,16 @@ async def doctor(config):
     else:
         result["grok"] = "disabled"
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 0 if result["codex"] == "ready" and (result["audio"] == "ready" or not config.microphone) else 2
+    return 0 if (result["codex"] == "ready" and result["ask"] == "ready" and result["ask_reply"] == "ready"
+                 and (result["audio"] == "ready" or not config.microphone)) else 2
 
 
 async def execute(args, dashboard=None):
     config = Config.load(args.config)
     if args.command == "init":
-        if not args.config.exists():
-            config.save(args.config)
+        config.save(args.config)  # Also remove retired Ask fields from existing configurations.
         print(f"Configuration: {args.config.resolve()}")
+        print(config.ask_config_error() or "Ask Grok Bot: subscription voice configured")
         return 0
     if args.command == "doctor":
         return await doctor(config)

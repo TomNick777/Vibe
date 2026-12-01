@@ -6,12 +6,16 @@ reads the CLI's current login. Missing/invalid percentages remain unavailable.
 import hashlib
 import http.client
 import json
+import logging
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .grok_auth import renew_login
+
 BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
+LOG = logging.getLogger(__name__)
 
 
 class GrokUsageError(RuntimeError):
@@ -54,8 +58,7 @@ class GrokUsage:
         self.auth_path = Path(auth_path) if auth_path else Path.home() / ".grok" / "auth.json"
         self.account = None
 
-    def read(self):
-        self.account = None
+    def _account(self):
         try:
             auth = json.loads(self.auth_path.read_text(encoding="utf-8"))
             accounts = [v for k, v in auth.items() if k.startswith("https://auth.x.ai::")
@@ -65,8 +68,59 @@ class GrokUsage:
             raise GrokUsageError("Grok login unavailable; run grok login --oauth") from None
         if len(accounts) != 1:
             raise GrokUsageError("A single Grok CLI account is required")
-        account = accounts[0]
+        return accounts[0]
+
+    def read(self):
+        self.account = None
+        account = self._account()
         self.account = hashlib.sha256(account["user_id"].encode()).hexdigest()[:20]
+        renewed = False
+        try:
+            expiry = datetime.fromisoformat(account.get("expires_at", ""))
+            due = expiry.tzinfo is not None and expiry.timestamp() <= datetime.now(UTC).timestamp() + 600
+        except (TypeError, ValueError, OverflowError):
+            due = False
+        if due and account.get("refresh_token"):
+            account = self._renew(account)
+            renewed = True
+        try:
+            body = self._billing(account)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403) and not renewed and account.get("refresh_token"):
+                updated = self._renew(account)
+                if updated["key"] != account["key"]:
+                    try:
+                        body = self._billing(updated)
+                    except urllib.error.HTTPError as retry:
+                        raise self._http_error(retry.code) from None
+                else:
+                    raise self._http_error(exc.code) from None
+            else:
+                raise self._http_error(exc.code) from None
+        result = parse_billing(body, datetime.now(UTC).timestamp())
+        result["account"] = self.account
+        return result
+
+    def _renew(self, previous):
+        try:
+            renew_login(self.auth_path)
+        except RuntimeError as exc:
+            raise GrokUsageError(str(exc), keep_cache=True) from None
+        account = self._account()
+        if account["user_id"] != previous["user_id"]:
+            self.account = None
+            raise GrokUsageError("Grok account changed during sign-in renewal; retrying next poll")
+        if account["key"] != previous["key"]:
+            LOG.info("Grok CLI renewed sign-in automatically")
+        return account
+
+    @staticmethod
+    def _http_error(code):
+        message = (f"Grok sign-in required (HTTP {code}); run grok login --oauth" if code in (401, 403)
+                   else f"Grok billing HTTP {code}")
+        return GrokUsageError(message, keep_cache=True)
+
+    def _billing(self, account):
         request = urllib.request.Request(BILLING_URL, headers={
             "Authorization": "Bearer " + account["key"], "X-XAI-Token-Auth": "xai-grok-cli",
             "x-userid": account["user_id"], "x-grok-client-version": "1.0.46",
@@ -78,14 +132,10 @@ class GrokUsage:
                 if len(raw) > 1_048_576:
                     raise GrokUsageError("Grok billing response too large")
                 body = json.loads(raw)
-        except urllib.error.HTTPError as exc:
-            message = ("Grok sign-in required; run grok login --oauth" if exc.code in (401, 403)
-                       else f"Grok billing HTTP {exc.code}")
-            raise GrokUsageError(message, keep_cache=True) from None
+        except urllib.error.HTTPError:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, EOFError):
             raise GrokUsageError("Grok billing connection unavailable", keep_cache=True) from None
         except ValueError:
             raise GrokUsageError("Grok billing returned invalid JSON") from None
-        result = parse_billing(body, datetime.now(UTC).timestamp())
-        result["account"] = self.account
-        return result
+        return body

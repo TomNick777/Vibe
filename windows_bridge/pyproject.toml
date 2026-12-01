@@ -9,11 +9,11 @@ description = "Vibe Windows BLE voice input and AI quota panel bridge"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = ["bleak==3.0.2", "sounddevice==0.5.5", "numpy>=2.0,<3",
-                "pystray==0.19.5", "pillow>=10,<13"]
+                "pystray==0.19.5", "pillow>=10,<13", "cryptography>=46,<50", "websockets==15.0.1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
-assets = ["pillow>=10"]
+assets = ["pillow>=10", "fonttools>=4.59,<5"]
 
 [project.scripts]
 m5vibe = "m5vibe.__main__:main"

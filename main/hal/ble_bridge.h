@@ -23,12 +23,20 @@ struct CodexTask {
     std::string title;
 };
 
+void ingest_wifi_panel(const std::string& json);
 void set_enabled(bool enabled);
 bool is_enabled();
 bool is_connected();
 bool disconnect_current();
 bool is_typeless_input_mode();
 bool microphone_voice_ready();
+bool ask_available();
+bool ask_busy();
+std::string ask_status();
+std::string ask_reply_text();
+uint32_t ask_reply_sequence();
+bool begin_ask();
+void end_ask(bool cancel = false);
 void set_voice_capture_active(bool active);
 bool voice_session_interrupted();
 bool consume_voice_start_timeout();

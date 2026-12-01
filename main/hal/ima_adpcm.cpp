@@ -55,6 +55,24 @@ std::uint8_t encode_nibble(std::int16_t sample, int& predictor, int& step_index)
 
 namespace ima_adpcm {
 
+bool decode(const uint8_t* block, std::size_t bytes, int16_t* samples)
+{
+    if (!block || !samples || bytes != 164 || block[2] > 88 || block[3] != 0) return false;
+    int predictor = static_cast<int16_t>(block[0] | (static_cast<uint16_t>(block[1]) << 8));
+    int index = block[2];
+    samples[0] = predictor;
+    for (size_t i = 1; i < kSamplesPerBlock; ++i) {
+        const auto code = (block[4 + (i - 1) / 2] >> (4 * ((i - 1) % 2))) & 15;
+        const int step = kStepTable[index];
+        const int difference = (step >> 3) + ((code & 4) ? step : 0) +
+                               ((code & 2) ? step >> 1 : 0) + ((code & 1) ? step >> 2 : 0);
+        predictor = std::clamp(predictor + ((code & 8) ? -difference : difference), -32768, 32767);
+        index = std::clamp(index + kIndexTable[code], 0, 88);
+        samples[i] = static_cast<int16_t>(predictor);
+    }
+    return true;
+}
+
 void Encoder::reset()
 {
     step_index_ = 0;

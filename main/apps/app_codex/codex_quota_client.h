@@ -27,6 +27,7 @@ struct QuotaSnapshot {
     bool needsConfirmation    = false;
     bool idleAnimations       = true;
     uint32_t idleSeconds      = 18;
+    uint32_t idleExpressionMask = 31;
     std::string expression    = "";
     uint32_t expressionEvent   = 0;
     uint32_t expressionTtlMs   = 0;

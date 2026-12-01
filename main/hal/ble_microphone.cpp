@@ -1,4 +1,5 @@
 #include "ble_microphone.h"
+#include "wifi_voice.h"
 
 #include "hal.h"
 #include "ima_adpcm.h"
@@ -316,10 +317,10 @@ void capture_task(void*)
     while (true) {
         apply_voice_start_timeout();
         apply_stop_deadline();
-        if (!ble_microphone::is_streaming()) {
+        if (!ble_microphone::is_streaming() && !wifi_voice::capture_active()) {
             release_stream_audio();
             poll_stats();
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
             continue;
         }
         // Codec/I2S wake-up may take time and must never run inside the
@@ -352,7 +353,8 @@ void capture_task(void*)
             continue;
         }
         resample_to_16khz(source, frame);
-        send_adpcm(frame.data());
+        if (wifi_voice::capture_active()) wifi_voice::push(frame.data(), frame.size());
+        else if (!wifi_voice::selected()) send_adpcm(frame.data());
         poll_stats();
     }
 }

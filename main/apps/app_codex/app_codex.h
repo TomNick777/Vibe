@@ -48,6 +48,8 @@ private:
     bool _confirm_long_sent = false;
     bool _confirm_routes_to_primary = false;
     bool _voice_session_interrupted = false;
+    bool _ask_keys_suppressed = false;
+    bool _ask_button_active = false;
     VoiceStartGate _voice_start_gate;
     uint32_t _primary_input_down_ms = 0;
     uint32_t _voice_mode_since_ms = 0;

@@ -1,6 +1,9 @@
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from .expressions import ALL_IDLE_MASK, DEFAULT_IDLE_MASK
 
 
 @dataclass
@@ -23,15 +26,26 @@ class Config:
     voice_mode: str = "hold"
     idle_animations: bool = True
     idle_seconds: int = 18
+    idle_expression_mask: int = DEFAULT_IDLE_MASK
+    desktop_theme: str = "classic"
+    grokbot_voice_agent_id: str = ""
 
     @classmethod
     def load(cls, path: Path):
-        config = cls(**json.loads(path.read_text(encoding="utf-8"))) if path.exists() else cls()
+        values = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        # Migrate only the retired Ask fields; unrelated unknown fields still fail.
+        for name in ("ask_provider", "grokbot_webhook_url", "grokbot_webhook_key", "reply_ntfy_topic", "reply_key"):
+            values.pop(name, None)
+        config = cls(**values)
         config.validate()
         return config
 
     def validate(self):
         config = self
+        if not isinstance(config.grokbot_voice_agent_id, str):
+            raise ValueError("grokbot_voice_agent_id must be a string")
+        if config.desktop_theme not in ("classic", "brutalist"):
+            raise ValueError("desktop_theme must be classic or brutalist")
         for name in ("primary_key", "primary_modifier", "confirm_key", "confirm_modifier",
                      "confirm_long_key", "confirm_long_modifier"):
             value = getattr(config, name)
@@ -53,6 +67,9 @@ class Config:
             raise ValueError("idle_animations must be a boolean")
         if type(config.idle_seconds) is not int or not 8 <= config.idle_seconds <= 120:
             raise ValueError("idle_seconds must be between 8 and 120")
+        if (type(config.idle_expression_mask) is not int or config.idle_expression_mask < 0
+                or config.idle_expression_mask & ~ALL_IDLE_MASK):
+            raise ValueError("idle_expression_mask contains unsupported or preview-only expressions")
 
     def save(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -67,3 +84,8 @@ class Config:
                 "confirm_long_key": self.confirm_long_key, "confirm_long_modifier": self.confirm_long_modifier,
                 "confirm_long_action": "Ctrl+Return", "shake_action": "None",
                 "microphone_gate_enabled": self.microphone, "microphone_ready": ready}
+
+    def ask_config_error(self) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", self.grokbot_voice_agent_id):
+            return "Ask Grok Bot: set grokbot_voice_agent_id for subscription voice"
+        return ""

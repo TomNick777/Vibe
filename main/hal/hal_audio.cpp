@@ -117,7 +117,7 @@ public:
         esp_codec_dev_set_in_gain(_codec_dev, gain);
     }
 
-    void play(std::vector<int16_t>& data, bool async)
+    void play(std::vector<int16_t>& data, bool async, bool appendSilence = true)
     {
         std::lock_guard<std::mutex> lock(_mutex);
         if (async) {
@@ -130,7 +130,7 @@ public:
                 mclog::tagWarn(_tag, "audio is playing");
                 return;
             }
-            _write(data);
+            _write(data, appendSilence);
         }
     }
 
@@ -214,10 +214,11 @@ private:
         }
     }
 
-    void _write(const std::vector<int16_t>& data)
+    void _write(const std::vector<int16_t>& data, bool appendSilence = true)
     {
         esp_codec_dev_write(_codec_dev, (void*)data.data(), data.size() * sizeof(int16_t));
-        esp_codec_dev_write(_codec_dev, (void*)_silence_buffer.data(), _silence_buffer.size() * sizeof(int16_t));
+        if (appendSilence)
+            esp_codec_dev_write(_codec_dev, (void*)_silence_buffer.data(), _silence_buffer.size() * sizeof(int16_t));
     }
 
     void _i2s_init()
@@ -225,6 +226,8 @@ private:
         mclog::tagInfo(_tag, "i2s init");
 
         i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_PORT, I2S_ROLE_MASTER);
+        // Idle TX must emit silence instead of replaying the last DMA audio buffer.
+        chan_cfg.auto_clear_after_cb = true;
         i2s_std_config_t std_cfg   = {
             .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate),
             .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
@@ -481,9 +484,9 @@ void Hal::audioRecord(std::vector<int16_t>& data, uint16_t durationMs, float gai
     _audio_codec.record(data, durationMs, gain);
 }
 
-void Hal::audioPlay(std::vector<int16_t>& data, bool async)
+void Hal::audioPlay(std::vector<int16_t>& data, bool async, bool appendSilence)
 {
-    _audio_codec.play(data, async);
+    _audio_codec.play(data, async, appendSilence);
 }
 
 int Hal::getAudioSampleRate()

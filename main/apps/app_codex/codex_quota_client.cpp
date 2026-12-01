@@ -319,6 +319,7 @@ bool QuotaClient::parsePanelJson(const std::string& body, QuotaSnapshot& snapsho
     if (!pet.isNull()) {
         snapshot.idleAnimations = jsonBool(pet["idle_enabled"], true);
         snapshot.idleSeconds = static_cast<uint32_t>(std::clamp<int64_t>(jsonInt64(pet["idle_seconds"], 18), 8, 120));
+        snapshot.idleExpressionMask = static_cast<uint32_t>(std::clamp<int64_t>(jsonInt64(pet["idle_mask"], 31), 0, 131071));
         snapshot.expression = jsonString(pet["expression"], "");
         snapshot.expressionEvent = static_cast<uint32_t>(std::clamp<int64_t>(jsonInt64(pet["event_id"], 0), 0, INT32_MAX));
         snapshot.expressionTtlMs = static_cast<uint32_t>(std::clamp<int64_t>(jsonInt64(pet["remaining_ms"], 0), 0, 5000));
